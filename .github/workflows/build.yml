@@ -19,24 +19,32 @@ jobs:
           distribution: temurin
           java-version: '17'
 
-      - uses: android-actions/setup-android@v3
+      - name: Show environment
+        run: |
+          java -version
+          echo "ANDROID_HOME=$ANDROID_HOME"
+          ls "$ANDROID_HOME" || true
+          ls "$ANDROID_HOME/cmdline-tools" || true
 
-      - run: |
-          yes | sdkmanager --licenses > /dev/null 2>&1 || true
-          sdkmanager "platform-tools" "platforms;android-33" "build-tools;33.0.1"
+      - name: Install Android packages
+        run: |
+          SDK_BIN="$ANDROID_HOME/cmdline-tools/latest/bin"
+          if [ ! -x "$SDK_BIN/sdkmanager" ]; then
+            SDK_BIN="$(dirname "$(find "$ANDROID_HOME" -name sdkmanager -type f | head -1)")"
+          fi
+          echo "sdkmanager at: $SDK_BIN"
+          yes | "$SDK_BIN/sdkmanager" --licenses > /dev/null 2>&1 || true
+          "$SDK_BIN/sdkmanager" "platforms;android-33" "build-tools;33.0.1" "platform-tools" || echo "install skipped, let gradle auto-download"
 
-      - uses: gradle/actions/setup-gradle@v3
+      - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.2'
 
-      - run: gradle assembleDebug --no-daemon --stacktrace
+      - name: Build debug APK
+        run: gradle assembleDebug --no-daemon --stacktrace
 
-      - uses: actions/upload-artifact@v4
-        with:
-          name: coupon-auto-apk
-          path: app/build/outputs/apk/debug/*.apk
-
-      - uses: softprops/action-gh-release@v2
+      - name: Create Release
+        uses: softprops/action-gh-release@v2
         with:
           tag_name: v1.0.${{ github.run_number }}
           name: 领券助手 v1.0.${{ github.run_number }}
