@@ -14,25 +14,38 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 
-/**
- * 核心服务：监听窗口变化 → 找「立即领取」→ 点击 → 1.5 秒后校验 → 同一张券最多点 N 次
- *
- * 三级点击策略：可点击祖先 ACTION_CLICK → 手势点击节点中心 → 记录失败
- * 全部在无障碍线程外做延时校验，避免 ANR
- */
 public class ClaimService extends AccessibilityService {
 
     private static final long SCAN_THROTTLE_MS = 300L;
     private static final long VERIFY_DELAY_MS = 1500L;
+    private static final long DIAG_THROTTLE_MS = 8000L;
+    private static final long POLL_INTERVAL_MS = 2000L;
 
     private final Handler handler = new Handler(Looper.getMainLooper());
     private final HashMap<String, Integer> tapTimes = new HashMap<String, Integer>();
     private long lastScanAt = 0L;
+    private long lastDiagAt = 0L;
+    private String lastDiagPkg = "";
+    private boolean warnedNotPkg = false;
+    private int eventCount = 0;
+
+    private final Runnable pollTask = new Runnable() {
+        @Override
+        public void run() {
+            try {
+                scan();
+            } catch (Throwable t) {
+                LogBus.add("轮询异常: " + t.getClass().getSimpleName());
+            }
+            handler.postDelayed(this, POLL_INTERVAL_MS);
+        }
+    };
 
     @Override
     protected void onServiceConnected() {
         super.onServiceConnected();
-        LogBus.add("无障碍服务已启动");
+        LogBus.add("无障碍服务已启动，开始轮询");
+        handler.postDelayed(pollTask, 1000L);
     }
 
     @Override
@@ -40,6 +53,8 @@ public class ClaimService extends AccessibilityService {
         if (event == null) {
             return;
         }
+        eventCount++;
+
         int type = event.getEventType();
         if (type != AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED
                 && type != AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED
@@ -64,6 +79,12 @@ public class ClaimService extends AccessibilityService {
     public void onInterrupt() {
     }
 
+    @Override
+    public void onDestroy() {
+        handler.removeCallbacks(pollTask);
+        super.onDestroy();
+    }
+
     private void scan() {
         Config cfg = Config.load(this);
         if (!cfg.enabled) {
@@ -76,18 +97,23 @@ public class ClaimService extends AccessibilityService {
         }
 
         String pkg = root.getPackageName() == null ? "" : root.getPackageName().toString();
-        if (pkg.length() == 0) {
+        if (pkg.length() == 0 || pkg.equals(getPackageName())) {
             return;
         }
-        if (pkg.equals(getPackageName())) {
+
+        String want = cfg.targetPkg == null ? "" : cfg.targetPkg.trim();
+        boolean filterOn = want.length() > 0 && isPackageLike(want);
+        if (filterOn && !pkg.contains(want)) {
             return;
         }
-        if (cfg.targetPkg != null && cfg.targetPkg.length() > 0 && !pkg.contains(cfg.targetPkg)) {
-            return;
+        if (!filterOn && want.length() > 0 && !warnedNotPkg) {
+            warnedNotPkg = true;
+            LogBus.add("提示: 「" + want + "」不是包名，已按不限应用处理");
         }
 
         List<AccessibilityNodeInfo> hits = root.findAccessibilityNodeInfosByText(cfg.buttonText);
         if (hits == null || hits.isEmpty()) {
+            diagnose(pkg, "未找到「" + cfg.buttonText + "」");
             return;
         }
 
@@ -150,7 +176,66 @@ public class ClaimService extends AccessibilityService {
         }
     }
 
-    /** 优先点可点击祖先，实在不行按坐标手势点击（带 ±5px 抖动） */
+    /** 未命中时记录现场：包名 + 事件数 + 界面上能读到的文字 */
+    private void diagnose(String pkg, String reason) {
+        long now = SystemClock.uptimeMillis();
+        if (now - lastDiagAt < DIAG_THROTTLE_MS && pkg.equals(lastDiagPkg)) {
+            return;
+        }
+        lastDiagAt = now;
+        lastDiagPkg = pkg;
+
+        List<String> texts = new ArrayList<String>();
+        collectTexts(getRootInActiveWindow(), texts, 0);
+
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < texts.size(); i++) {
+            if (i > 0) {
+                sb.append("｜");
+            }
+            sb.append(texts.get(i));
+        }
+        if (texts.isEmpty()) {
+            sb.append("(空)");
+        }
+        LogBus.add("诊断 " + reason + " pkg=" + pkg + " 事件数=" + eventCount + " 可见文本: " + sb.toString());
+    }
+
+    private void collectTexts(AccessibilityNodeInfo n, List<String> out, int depth) {
+        if (n == null || depth > 30 || out.size() >= 15) {
+            return;
+        }
+        String s = n.getText() != null ? n.getText().toString().trim() : "";
+        if (s.length() == 0 && n.getContentDescription() != null) {
+            s = n.getContentDescription().toString().trim();
+        }
+        if (s.length() > 0) {
+            if (s.length() > 18) {
+                s = s.substring(0, 18);
+            }
+            out.add(s);
+        }
+        int c = n.getChildCount();
+        for (int i = 0; i < c; i++) {
+            collectTexts(n.getChild(i), out, depth + 1);
+            if (out.size() >= 15) {
+                return;
+            }
+        }
+    }
+
+    private boolean isPackageLike(String s) {
+        if (s.indexOf('.') <= 0 || s.indexOf(' ') >= 0) {
+            return false;
+        }
+        for (int i = 0; i < s.length(); i++) {
+            if (s.charAt(i) > 127) {
+                return false;
+            }
+        }
+        return true;
+    }
+
     private boolean clickNode(AccessibilityNodeInfo node) {
         AccessibilityNodeInfo cur = node;
         for (int i = 0; i < 8 && cur != null; i++) {
@@ -181,7 +266,6 @@ public class ClaimService extends AccessibilityService {
         return dispatchGesture(gd, null, null);
     }
 
-    /** 券标题当作幂等键，抠不到就按 30 秒时间桶兜底 */
     private String couponKey(AccessibilityNodeInfo root, String hint) {
         List<String> found = new ArrayList<String>();
         collect(root, hint, found, 0);
