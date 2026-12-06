@@ -2,38 +2,53 @@ package com.qt.couponauto;
 
 import android.accessibilityservice.AccessibilityService;
 import android.accessibilityservice.GestureDescription;
+import android.graphics.Bitmap;
 import android.graphics.Path;
 import android.graphics.Rect;
+import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.SystemClock;
+import android.view.Display;
 import android.view.accessibility.AccessibilityEvent;
 import android.view.accessibility.AccessibilityNodeInfo;
 import android.view.accessibility.AccessibilityWindowInfo;
 
 import java.util.ArrayList;
-import java.util.HashMap;
 import java.util.List;
 
+/**
+ * v2.0 图像识别版
+ *
+ * 背景：兑换券弹窗是播放器上的自绘浮层，任何窗口的无障碍节点树里都没有它的文字。
+ * 方案：takeScreenshot() 截屏，在像素里找「橙色大圆角按钮」，命中即按中心坐标点击；
+ *      按钮由「有」变「无」视为领取成功。
+ */
 public class ClaimService extends AccessibilityService {
 
-    private static final long SCAN_THROTTLE_MS = 300L;
-    private static final long VERIFY_DELAY_MS = 1500L;
-    private static final long DIAG_THROTTLE_MS = 5000L;
-    private static final long POLL_INTERVAL_MS = 2000L;
+    private static final long POLL_INTERVAL_MS = 1200L;
+    private static final long MIN_TAP_GAP_MS = 5000L;
+    private static final int MAX_TAP_PER_COUPON = 3;
+    private static final long DIAG_THROTTLE_MS = 6000L;
 
     private final Handler handler = new Handler(Looper.getMainLooper());
-    private final HashMap<String, Integer> tapTimes = new HashMap<String, Integer>();
-    private long lastScanAt = 0L;
+
+    private boolean imageBusy = false;
+    private long lastFrameAt = 0L;
+    private long lastTapAt = 0L;
+    private int lastTapX = -1;
+    private int lastTapY = -1;
+    private int tapCount = 0;
+    private boolean lastFrameHadButton = false;
     private long lastDiagAt = 0L;
+    private boolean warnedNoApi = false;
     private boolean warnedNotPkg = false;
-    private int eventCount = 0;
 
     private final Runnable pollTask = new Runnable() {
         @Override
         public void run() {
             try {
-                scan();
+                tick();
             } catch (Throwable t) {
                 LogBus.add("轮询异常: " + t.getClass().getSimpleName());
             }
@@ -44,35 +59,16 @@ public class ClaimService extends AccessibilityService {
     @Override
     protected void onServiceConnected() {
         super.onServiceConnected();
-        LogBus.add("无障碍服务已启动，多窗口扫描中");
+        LogBus.add("服务已启动｜图像识别模式");
+        if (Build.VERSION.SDK_INT < 30) {
+            LogBus.add("警告: 系统低于 Android 11，无法截屏，需要改用录屏授权方案");
+        }
         handler.postDelayed(pollTask, 1000L);
     }
 
     @Override
     public void onAccessibilityEvent(AccessibilityEvent event) {
-        if (event == null) {
-            return;
-        }
-        eventCount++;
-
-        int type = event.getEventType();
-        if (type != AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED
-                && type != AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED
-                && type != AccessibilityEvent.TYPE_WINDOWS_CHANGED) {
-            return;
-        }
-
-        long now = SystemClock.uptimeMillis();
-        if (now - lastScanAt < SCAN_THROTTLE_MS) {
-            return;
-        }
-        lastScanAt = now;
-
-        try {
-            scan();
-        } catch (Throwable t) {
-            LogBus.add("扫描异常: " + t.getClass().getSimpleName());
-        }
+        // 图像模式不依赖事件
     }
 
     @Override
@@ -85,38 +81,13 @@ public class ClaimService extends AccessibilityService {
         super.onDestroy();
     }
 
-    private static class Hit {
-        AccessibilityNodeInfo node;
-        AccessibilityNodeInfo root;
-        String pkg;
-    }
-
-    private List<AccessibilityWindowInfo> windows() {
-        List<AccessibilityWindowInfo> list = null;
-        try {
-            list = getWindows();
-        } catch (Throwable t) {
-        }
-        return list == null ? new ArrayList<AccessibilityWindowInfo>() : list;
-    }
-
-    private void scan() {
+    private void tick() {
         Config cfg = Config.load(this);
         if (!cfg.enabled) {
             return;
         }
 
-        List<AccessibilityWindowInfo> wins = windows();
-
-        AccessibilityNodeInfo activeRoot = null;
-        try {
-            activeRoot = getRootInActiveWindow();
-        } catch (Throwable t) {
-        }
-        String activePkg = "";
-        if (activeRoot != null && activeRoot.getPackageName() != null) {
-            activePkg = activeRoot.getPackageName().toString();
-        }
+        String activePkg = activePackage();
         if (activePkg.length() == 0 || activePkg.equals(getPackageName())) {
             return;
         }
@@ -131,42 +102,60 @@ public class ClaimService extends AccessibilityService {
             LogBus.add("提示: 「" + want + "」不是包名，已按不限应用处理");
         }
 
-        Hit hit = findClaim(wins, cfg.buttonText);
-        if (hit == null) {
-            diagnose(activePkg, wins, "未找到「" + cfg.buttonText + "」");
-            return;
-        }
-
-        String key = couponKey(hit.root, wins, cfg.couponHint);
-        Integer usedObj = tapTimes.get(key);
-        int used = usedObj == null ? 0 : usedObj.intValue();
-        if (used >= cfg.maxTapPerCoupon) {
-            return;
-        }
-
-        if (!clickNode(hit.node)) {
-            LogBus.add("点不动: " + key);
-            return;
-        }
-
-        tapTimes.put(key, Integer.valueOf(used + 1));
-        LogBus.add("点击领取 | " + key + " | 第" + (used + 1) + "次");
-
-        final Config fcfg = cfg;
-        final String fkey = key;
-        handler.postDelayed(new Runnable() {
-            @Override
-            public void run() {
-                verify(fcfg, fkey);
+        AccessibilityNodeInfo btn = findClaimText(cfg.buttonText);
+        if (btn != null) {
+            if (clickNode(btn)) {
+                lastTapAt = SystemClock.uptimeMillis();
+                LogBus.add("文本命中｜点击「" + cfg.buttonText + "」");
+                sleepQuiet(1200L);
+                return;
             }
-        }, VERIFY_DELAY_MS);
+        }
+
+        requestFrame(activePkg);
     }
 
-    /** 遍历所有窗口，优先取命中数最少的那个（弹窗层节点少、最干净） */
-    private Hit findClaim(List<AccessibilityWindowInfo> wins, String text) {
-        Hit best = null;
-        int bestCount = Integer.MAX_VALUE;
+    private void sleepQuiet(long ms) {
+        try {
+            Thread.sleep(ms);
+        } catch (InterruptedException e) {
+        }
+    }
 
+    private String activePackage() {
+        AccessibilityNodeInfo r = null;
+        try {
+            r = getRootInActiveWindow();
+        } catch (Throwable t) {
+        }
+        if (r != null && r.getPackageName() != null) {
+            return r.getPackageName().toString();
+        }
+        List<AccessibilityWindowInfo> wins = windows();
+        for (int i = 0; i < wins.size(); i++) {
+            AccessibilityNodeInfo w = null;
+            try {
+                w = wins.get(i).getRoot();
+            } catch (Throwable t) {
+            }
+            if (w != null && w.getPackageName() != null) {
+                return w.getPackageName().toString();
+            }
+        }
+        return "";
+    }
+
+    private List<AccessibilityWindowInfo> windows() {
+        List<AccessibilityWindowInfo> list = null;
+        try {
+            list = getWindows();
+        } catch (Throwable t) {
+        }
+        return list == null ? new ArrayList<AccessibilityWindowInfo>() : list;
+    }
+
+    private AccessibilityNodeInfo findClaimText(String text) {
+        List<AccessibilityWindowInfo> wins = windows();
         for (int i = 0; i < wins.size(); i++) {
             AccessibilityNodeInfo r = null;
             try {
@@ -181,113 +170,198 @@ public class ClaimService extends AccessibilityService {
                 hits = r.findAccessibilityNodeInfosByText(text);
             } catch (Throwable t) {
             }
-            if (hits == null || hits.isEmpty()) {
-                continue;
-            }
-            if (hits.size() < bestCount) {
-                bestCount = hits.size();
-                best = new Hit();
-                best.root = r;
-                best.node = hits.get(hits.size() - 1);
-                best.pkg = r.getPackageName() == null ? "" : r.getPackageName().toString();
+            if (hits != null && !hits.isEmpty()) {
+                return hits.get(hits.size() - 1);
             }
         }
-        return best;
+        return null;
     }
 
-    private void verify(Config cfg, String key) {
-        List<AccessibilityWindowInfo> wins = windows();
-
-        String[] words = new String[]{"领取成功", "已领取", "领取完成", "已放入", "已抢完", "已被领完", "领取失败", "活动结束"};
-        String hint = "";
-        for (int i = 0; i < words.length; i++) {
-            if (findClaim(wins, words[i]) != null) {
-                hint = words[i];
-                break;
+    private void requestFrame(final String activePkg) {
+        if (Build.VERSION.SDK_INT < 30) {
+            if (!warnedNoApi) {
+                warnedNoApi = true;
+                LogBus.add("无法截屏: 需 Android 11 以上");
             }
+            return;
+        }
+        if (imageBusy) {
+            return;
+        }
+        long now = SystemClock.uptimeMillis();
+        if (now - lastFrameAt < POLL_INTERVAL_MS) {
+            return;
+        }
+        lastFrameAt = now;
+        imageBusy = true;
+
+        try {
+            takeScreenshot(Display.DEFAULT_DISPLAY, getMainExecutor(),
+                    new TakeScreenshotCallback() {
+                        @Override
+                        public void onSuccess(ScreenshotResult result) {
+                            Bitmap soft = null;
+                            Rect found = null;
+                            try {
+                                if (Build.VERSION.SDK_INT >= 29) {
+                                    Bitmap raw = Bitmap.wrapHardwareBuffer(
+                                            result.getHardwareBuffer(), result.getColorSpace());
+                                    if (raw != null) {
+                                        soft = raw.copy(Bitmap.Config.ARGB_8888, false);
+                                        raw.recycle();
+                                    }
+                                }
+                                if (soft != null) {
+                                    found = findOrangeButton(soft);
+                                }
+                            } catch (Throwable t) {
+                                LogBus.add("图像解析失败: " + t.getClass().getSimpleName());
+                            } finally {
+                                try {
+                                    result.getHardwareBuffer().close();
+                                } catch (Throwable ignore) {
+                                }
+                                if (soft != null) {
+                                    soft.recycle();
+                                }
+                                imageBusy = false;
+                            }
+                            onFrameResult(found, activePkg);
+                        }
+
+                        @Override
+                        public void onFailure(int errorCode) {
+                            imageBusy = false;
+                            LogBus.add("截屏失败 code=" + errorCode);
+                        }
+                    });
+        } catch (Throwable t) {
+            imageBusy = false;
+            diagnose("截屏调用异常: " + t.getClass().getSimpleName(), activePkg);
+        }
+    }
+
+    private void onFrameResult(Rect btn, String activePkg) {
+        if (btn == null) {
+            if (lastFrameHadButton) {
+                lastFrameHadButton = false;
+                LogBus.add("结果: 按钮已消失，视为领取成功");
+                tapCount = 0;
+                lastTapX = -1;
+                lastTapY = -1;
+            }
+            diagnose("未找到橙色按钮", activePkg);
+            return;
         }
 
-        Hit still = findClaim(wins, cfg.buttonText);
+        lastFrameHadButton = true;
+        long now = SystemClock.uptimeMillis();
 
-        if (hint.length() > 0) {
-            LogBus.add("结果: " + hint + " | " + key);
-        } else if (still == null) {
-            LogBus.add("结果: 弹窗已消失(视为成功) | " + key);
+        boolean sameSpot = lastTapX > 0
+                && Math.abs(btn.centerX() - lastTapX) < 60
+                && Math.abs(btn.centerY() - lastTapY) < 120;
+
+        if (sameSpot && tapCount >= MAX_TAP_PER_COUPON) {
+            return;
+        }
+        if (sameSpot && now - lastTapAt < MIN_TAP_GAP_MS) {
+            return;
+        }
+
+        int x = btn.centerX() + (int) ((Math.random() - 0.5) * 8);
+        int y = btn.centerY() + (int) ((Math.random() - 0.5) * 8);
+
+        if (tap(x, y)) {
+            if (!sameSpot) {
+                tapCount = 0;
+            }
+            tapCount++;
+            lastTapAt = now;
+            lastTapX = btn.centerX();
+            lastTapY = btn.centerY();
+            LogBus.add("图像命中｜点击(" + x + "," + y + ") 第" + tapCount + "次");
         } else {
-            LogBus.add("结果: 未确认，等下次重试 | " + key);
+            LogBus.add("点击派发失败");
         }
     }
 
-    /** 未命中时把所有窗口的文本打出来，一次看清弹窗在第几层 */
-    private void diagnose(String activePkg, List<AccessibilityWindowInfo> wins, String reason) {
+    private Rect findOrangeButton(Bitmap bmp) {
+        int w = bmp.getWidth();
+        int h = bmp.getHeight();
+        int x0 = (int) (w * 0.20);
+        int x1 = (int) (w * 0.80);
+        int y0 = (int) (h * 0.35);
+        int y1 = (int) (h * 0.85);
+        int step = 4;
+
+        int minX = Integer.MAX_VALUE, maxX = -1, minY = Integer.MAX_VALUE, maxY = -1;
+        int hits = 0;
+
+        for (int y = y0; y < y1; y += step) {
+            for (int x = x0; x < x1; x += step) {
+                int c = bmp.getPixel(x, y);
+                int r = (c >> 16) & 0xFF;
+                int g = (c >> 8) & 0xFF;
+                int b = c & 0xFF;
+                if (r > 210 && g > 70 && g < 150 && b < 110) {
+                    hits++;
+                    if (x < minX) {
+                        minX = x;
+                    }
+                    if (x > maxX) {
+                        maxX = x;
+                    }
+                    if (y < minY) {
+                        minY = y;
+                    }
+                    if (y > maxY) {
+                        maxY = y;
+                    }
+                }
+            }
+        }
+
+        if (hits < 200 || maxX <= minX || maxY <= minY) {
+            return null;
+        }
+
+        int bw = maxX - minX;
+        int bh = maxY - minY;
+        double ratio = bh == 0 ? 0 : (double) bw / (double) bh;
+        int cx = (minX + maxX) / 2;
+
+        boolean wideEnough = bw > w * 0.45;
+        boolean heightOk = bh > h * 0.02 && bh < h * 0.13;
+        boolean ratioOk = ratio > 2.0 && ratio < 7.0;
+        boolean centered = cx > w * 0.30 && cx < w * 0.70;
+
+        double density = (double) hits / (double) ((bw / step + 1) * (bh / step + 1));
+
+        if (wideEnough && heightOk && ratioOk && centered && density > 0.45) {
+            return new Rect(minX, minY, maxX, maxY);
+        }
+        return null;
+    }
+
+    private void diagnose(String reason, String pkg) {
         long now = SystemClock.uptimeMillis();
         if (now - lastDiagAt < DIAG_THROTTLE_MS) {
             return;
         }
-        if (isNoisePackage(activePkg)) {
+        if (isNoise(pkg)) {
             return;
         }
         lastDiagAt = now;
-
-        StringBuilder sb = new StringBuilder();
-        sb.append("诊断 ").append(reason).append(" 活动窗口=").append(activePkg)
-                .append(" 事件数=").append(eventCount).append(" 窗口数=").append(wins.size());
-
-        for (int i = 0; i < wins.size(); i++) {
-            AccessibilityNodeInfo r = null;
-            try {
-                r = wins.get(i).getRoot();
-            } catch (Throwable t) {
-            }
-            String p = "-";
-            if (r != null && r.getPackageName() != null) {
-                p = r.getPackageName().toString();
-            }
-            List<String> texts = new ArrayList<String>();
-            collectTexts(r, texts, 0, 8);
-            StringBuilder ts = new StringBuilder();
-            for (int k = 0; k < texts.size(); k++) {
-                if (k > 0) {
-                    ts.append("｜");
-                }
-                ts.append(texts.get(k));
-            }
-            sb.append("  [").append(i).append("]").append(p).append(": ");
-            sb.append(ts.length() == 0 ? "(空)" : ts.toString());
-        }
-        LogBus.add(sb.toString());
+        LogBus.add("诊断 " + reason + "｜前台=" + pkg + "｜已点" + tapCount + "次");
     }
 
-    private boolean isNoisePackage(String pkg) {
-        if (pkg == null) {
+    private boolean isNoise(String pkg) {
+        if (pkg == null || pkg.length() == 0) {
             return true;
         }
         String p = pkg.toLowerCase();
         return p.contains("systemui") || p.contains("launcher") || p.contains("screenshot")
                 || p.contains("permissioncontroller");
-    }
-
-    private void collectTexts(AccessibilityNodeInfo n, List<String> out, int depth, int limit) {
-        if (n == null || depth > 30 || out.size() >= limit) {
-            return;
-        }
-        String s = n.getText() != null ? n.getText().toString().trim() : "";
-        if (s.length() == 0 && n.getContentDescription() != null) {
-            s = n.getContentDescription().toString().trim();
-        }
-        if (s.length() > 0) {
-            if (s.length() > 16) {
-                s = s.substring(0, 16);
-            }
-            out.add(s);
-        }
-        int c = n.getChildCount();
-        for (int i = 0; i < c; i++) {
-            collectTexts(n.getChild(i), out, depth + 1, limit);
-            if (out.size() >= limit) {
-                return;
-            }
-        }
     }
 
     private boolean isPackageLike(String s) {
@@ -306,74 +380,41 @@ public class ClaimService extends AccessibilityService {
         AccessibilityNodeInfo cur = node;
         for (int i = 0; i < 8 && cur != null; i++) {
             if (cur.isClickable()) {
-                if (cur.performAction(AccessibilityNodeInfo.ACTION_CLICK)) {
-                    return true;
+                try {
+                    if (cur.performAction(AccessibilityNodeInfo.ACTION_CLICK)) {
+                        return true;
+                    }
+                } catch (Throwable t) {
                 }
             }
-            cur = cur.getParent();
+            try {
+                cur = cur.getParent();
+            } catch (Throwable t) {
+                cur = null;
+            }
         }
-
         Rect r = new Rect();
-        node.getBoundsInScreen(r);
+        try {
+            node.getBoundsInScreen(r);
+        } catch (Throwable t) {
+            return false;
+        }
         if (r.width() <= 0 || r.height() <= 0) {
             return false;
         }
-        int x = r.centerX() + (int) ((Math.random() - 0.5) * 10);
-        int y = r.centerY() + (int) ((Math.random() - 0.5) * 10);
-        return tap(x, y);
+        return tap(r.centerX(), r.centerY());
     }
 
     private boolean tap(int x, int y) {
-        Path p = new Path();
-        p.moveTo(x, y);
-        GestureDescription.StrokeDescription stroke =
-                new GestureDescription.StrokeDescription(p, 0L, 60L);
-        GestureDescription gd = new GestureDescription.Builder().addStroke(stroke).build();
-        return dispatchGesture(gd, null, null);
-    }
-
-    /** 券标题当幂等键：先在命中窗口找，再遍历其余窗口，最后退化成 30 秒时间桶 */
-    private String couponKey(AccessibilityNodeInfo hitRoot, List<AccessibilityWindowInfo> wins, String hint) {
-        List<String> found = new ArrayList<String>();
-        collect(hitRoot, hint, found, 0);
-        if (found.isEmpty()) {
-            for (int i = 0; i < wins.size(); i++) {
-                AccessibilityNodeInfo r = null;
-                try {
-                    r = wins.get(i).getRoot();
-                } catch (Throwable t) {
-                }
-                collect(r, hint, found, 0);
-                if (!found.isEmpty()) {
-                    break;
-                }
-            }
-        }
-        if (!found.isEmpty()) {
-            String s = found.get(0).replaceAll("\\s+", "");
-            if (s.length() > 40) {
-                s = s.substring(0, 40);
-            }
-            return s;
-        }
-        return "T" + (System.currentTimeMillis() / 30000L);
-    }
-
-    private void collect(AccessibilityNodeInfo n, String hint, List<String> out, int depth) {
-        if (n == null || depth > 25 || out.size() > 0) {
-            return;
-        }
-        CharSequence t = n.getText();
-        if (t != null && t.toString().contains(hint)) {
-            out.add(t.toString());
-            return;
-        }
-        int c = n.getChildCount();
-        for (int i = 0; i < c; i++) {
-            collect(n.getChild(i), hint, out, depth + 1);
-            if (out.size() > 0) {
-                return;
-            }
+        try {
+            Path p = new Path();
+            p.moveTo(x, y);
+            GestureDescription.StrokeDescription stroke =
+                    new GestureDescription.StrokeDescription(p, 0L, 60L);
+            GestureDescription gd = new GestureDescription.Builder().addStroke(stroke).build();
+            return dispatchGesture(gd, null, null);
+        } catch (Throwable t) {
+            return false;
         }
     }
 }
