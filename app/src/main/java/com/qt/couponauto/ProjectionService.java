@@ -49,6 +49,9 @@ public class ProjectionService extends Service {
     private int tapCount = 0;
     private boolean hadButton = false;
     private boolean warnedNoAccess = false;
+    private int lastHits = 0;
+    private int lastBands = 0;
+    private long lastDiagAt = 0L;
 
     @Override
     public IBinder onBind(Intent intent) {
@@ -202,6 +205,7 @@ public class ProjectionService extends Service {
                 lastY = -1;
                 LogBus.add("结果: 按钮已消失，视为领取成功");
             }
+            diag();
             return;
         }
 
@@ -245,62 +249,119 @@ public class ProjectionService extends Service {
         }
     }
 
+    /** 按行扫描横向连续橙色块找按钮，避免粉色弹窗背景把范围撑爆 */
     private Rect findOrangeButton(Bitmap bmp) {
         int w = bmp.getWidth();
         int h = bmp.getHeight();
-        int x0 = (int) (w * 0.18);
-        int x1 = (int) (w * 0.82);
-        int y0 = (int) (h * 0.35);
-        int y1 = (int) (h * 0.85);
         int step = 3;
+        int x0 = (int) (w * 0.15);
+        int x1 = (int) (w * 0.85);
+        int y0 = (int) (h * 0.28);
+        int y1 = (int) (h * 0.88);
+        if (x1 <= x0 || y1 <= y0) {
+            return null;
+        }
 
-        int minX = Integer.MAX_VALUE, maxX = -1, minY = Integer.MAX_VALUE, maxY = -1;
-        int hits = 0;
+        int minRowHits = (int) (((x1 - x0) / step) * 0.30);
+        lastHits = 0;
+        lastBands = 0;
 
-        for (int y = y0; y < y1; y += step) {
+        Rect best = null;
+        int bestArea = 0;
+
+        boolean inBand = false;
+        int bMinY = 0, bMaxY = 0, bMinX = 0, bMaxX = 0;
+
+        for (int y = y0; y <= y1; y += step) {
+            int rowHits = 0;
+            int rowMinX = Integer.MAX_VALUE;
+            int rowMaxX = -1;
             for (int x = x0; x < x1; x += step) {
                 int c = bmp.getPixel(x, y);
                 int r = (c >> 16) & 0xFF;
                 int g = (c >> 8) & 0xFF;
                 int b = c & 0xFF;
-                if (r > 205 && g > 60 && g < 155 && b < 115) {
-                    hits++;
-                    if (x < minX) {
-                        minX = x;
+                if (r >= 200 && g >= 55 && g <= 175 && b <= 135 && g >= b + 8) {
+                    rowHits++;
+                    if (x < rowMinX) {
+                        rowMinX = x;
                     }
-                    if (x > maxX) {
-                        maxX = x;
+                    if (x > rowMaxX) {
+                        rowMaxX = x;
                     }
-                    if (y < minY) {
-                        minY = y;
+                }
+            }
+            lastHits += rowHits;
+
+            if (rowHits >= minRowHits) {
+                if (!inBand) {
+                    inBand = true;
+                    bMinY = y;
+                    bMinX = rowMinX;
+                    bMaxX = rowMaxX;
+                }
+                bMaxY = y;
+                if (rowMinX < bMinX) {
+                    bMinX = rowMinX;
+                }
+                if (rowMaxX > bMaxX) {
+                    bMaxX = rowMaxX;
+                }
+            } else if (inBand) {
+                Rect r = judgeBand(bMinY, bMaxY, bMinX, bMaxX, w, h, step);
+                if (r != null) {
+                    lastBands++;
+                    int area = r.width() * r.height();
+                    if (area > bestArea) {
+                        bestArea = area;
+                        best = r;
                     }
-                    if (y > maxY) {
-                        maxY = y;
-                    }
+                }
+                inBand = false;
+            }
+        }
+
+        if (inBand) {
+            Rect r = judgeBand(bMinY, bMaxY, bMinX, bMaxX, w, h, step);
+            if (r != null) {
+                lastBands++;
+                int area = r.width() * r.height();
+                if (area > bestArea) {
+                    best = r;
                 }
             }
         }
 
-        if (hits < 150 || maxX <= minX || maxY <= minY) {
+        return best;
+    }
+
+    private Rect judgeBand(int minY, int maxY, int minX, int maxX, int w, int h, int step) {
+        int bw = maxX - minX;
+        int bh = maxY - minY + step;
+        if (bw <= 0 || bh <= 0) {
             return null;
         }
-
-        int bw = maxX - minX;
-        int bh = maxY - minY;
-        double ratio = bh == 0 ? 0 : (double) bw / (double) bh;
+        double ratio = (double) bw / (double) bh;
         int cx = (minX + maxX) / 2;
 
-        boolean wideEnough = bw > w * 0.40;
-        boolean heightOk = bh > h * 0.015 && bh < h * 0.15;
-        boolean ratioOk = ratio > 1.8 && ratio < 8.0;
-        boolean centered = cx > w * 0.25 && cx < w * 0.75;
+        boolean widthOk = bw > w * 0.30;
+        boolean heightOk = bh > h * 0.008 && bh < h * 0.22;
+        boolean ratioOk = ratio > 1.3 && ratio < 20.0;
+        boolean centered = cx > w * 0.20 && cx < w * 0.80;
 
-        double density = (double) hits / (double) ((bw / step + 1) * (bh / step + 1));
-
-        if (wideEnough && heightOk && ratioOk && centered && density > 0.40) {
+        if (widthOk && heightOk && ratioOk && centered) {
             return new Rect(minX, minY, maxX, maxY);
         }
         return null;
+    }
+
+    private void diag() {
+        long now = SystemClock.uptimeMillis();
+        if (now - lastDiagAt < 8000L) {
+            return;
+        }
+        lastDiagAt = now;
+        LogBus.add("未命中｜橙色像素=" + lastHits + "｜候选区段=" + lastBands);
     }
 
     private Notification buildNotification() {
