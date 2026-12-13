@@ -44,10 +44,44 @@ public class ProjectionService extends Service {
 
     private long lastAnalyzeAt = 0L;
     private long lastTapAt = 0L;
+    private long lastBeatAt = 0L;
+    private long lastTextTapAt = 0L;
+    private int frameCount = 0;
+    private boolean imageBusy = false;
+    private final Handler mainHandler = new Handler(Looper.getMainLooper());
+
+    /** 不依赖系统回调，主动去 ImageReader 取最新帧；顺带每 10 秒报心跳 */
+    private final Runnable pollFrame = new Runnable() {
+        @Override
+        public void run() {
+            if (reader != null && !imageBusy) {
+                imageBusy = true;
+                Image img = null;
+                try {
+                    img = reader.acquireLatestImage();
+                } catch (Throwable t) {
+                }
+                if (img != null) {
+                    handleImage(img);
+                }
+                imageBusy = false;
+            }
+
+            long t = SystemClock.uptimeMillis();
+            if (t - lastBeatAt > 10000L) {
+                lastBeatAt = t;
+                LogBus.add("心跳 帧数=" + frameCount + " 监听="
+                        + (Config.load(ProjectionService.this).enabled ? "开" : "关"));
+            }
+            mainHandler.postDelayed(this, 1200L);
+        }
+    };
     private int lastX = -1;
     private int lastY = -1;
     private int tapCount = 0;
     private boolean hadButton = false;
+    private int missStreak = 0;
+    private boolean awaitResult = false;
     private boolean warnedNoAccess = false;
     private int lastHits = 0;
     private int lastBands = 0;
@@ -119,30 +153,37 @@ public class ProjectionService extends Service {
             reader.setOnImageAvailableListener(new ImageReader.OnImageAvailableListener() {
                 @Override
                 public void onImageAvailable(ImageReader r) {
-                    onFrame(r);
+                    Image img = null;
+                    try {
+                        img = r.acquireLatestImage();
+                    } catch (Throwable t) {
+                    }
+                    if (img != null) {
+                        handleImage(img);
+                    }
                 }
-            }, new Handler(Looper.getMainLooper()));
+            }, mainHandler);
 
-            LogBus.add("录屏监控已启动 " + outW + "x" + outH);
+            lastBeatAt = SystemClock.uptimeMillis();
+            mainHandler.post(pollFrame);
+
+            LogBus.add("录屏监控已启动 " + outW + "x" + outH
+                    + " 监听=" + (Config.load(this).enabled ? "开" : "关"));
         } catch (Throwable t) {
             LogBus.add("启动录屏失败: " + t.getClass().getSimpleName());
             stopSelf();
         }
     }
 
-    private void onFrame(ImageReader r) {
-        Image img = null;
-        try {
-            img = r.acquireLatestImage();
-        } catch (Throwable t) {
-        }
-        if (img == null) {
-            return;
-        }
+    private void handleImage(Image img) {
+        frameCount++;
 
         long now = SystemClock.uptimeMillis();
         if (now - lastAnalyzeAt < ANALYZE_INTERVAL_MS) {
-            img.close();
+            try {
+                img.close();
+            } catch (Throwable ignore) {
+            }
             return;
         }
         lastAnalyzeAt = now;
@@ -193,24 +234,64 @@ public class ProjectionService extends Service {
     private void analyze(Bitmap bmp) {
         Config cfg = Config.load(this);
         if (!cfg.enabled) {
+            long t = SystemClock.uptimeMillis();
+            if (t - lastDiagAt > 10000L) {
+                lastDiagAt = t;
+                LogBus.add("已暂停监听（回 App 点「开始监听」）");
+            }
+            return;
+        }
+
+        // 录屏切页/锁屏常返回近全黑帧，跳过，别拿它当"按钮消失"
+        if (isBlankFrame(bmp)) {
+            return;
+        }
+
+        // 通道一优先：节点树文本点击，不吃「模拟点击」权限
+        long tn = SystemClock.uptimeMillis();
+        if (tn - lastTextTapAt > 5000L && ClaimService.ready()
+                && ClaimService.clickByText(cfg.buttonText)) {
+            lastTextTapAt = tn;
+            lastTapAt = tn;
+            awaitResult = true;
+            LogBus.add("文本通道: 命中并点击「" + cfg.buttonText + "」");
             return;
         }
 
         Rect btn = findOrangeButton(bmp);
         if (btn == null) {
+            if (awaitResult) {
+                awaitResult = false;
+                LogBus.add("复查: 按钮已消失，点击生效");
+            }
             if (hadButton) {
-                hadButton = false;
-                tapCount = 0;
-                lastX = -1;
-                lastY = -1;
-                LogBus.add("结果: 按钮已消失，视为领取成功");
+                missStreak++;
+                if (missStreak >= 3) {
+                    hadButton = false;
+                    missStreak = 0;
+                    tapCount = 0;
+                    lastX = -1;
+                    lastY = -1;
+                    LogBus.add("结果: 连续3帧无按钮，判定领取成功");
+                }
             }
             diag();
             return;
         }
 
-        hadButton = true;
+        if (!hadButton) {
+            hadButton = true;
+            missStreak = 0;
+            LogBus.add("检测到领取按钮");
+        }
+        missStreak = 0;
+
         long now = SystemClock.uptimeMillis();
+
+        if (awaitResult && now - lastTapAt > 1200L) {
+            awaitResult = false;
+            LogBus.add("复查: 点击后按钮仍在，判定未生效");
+        }
 
         boolean sameSpot = lastX > 0
                 && Math.abs(btn.centerX() - lastX) < 40
@@ -232,8 +313,17 @@ public class ProjectionService extends Service {
         }
         warnedNoAccess = false;
 
+        // 同一位置连点不中时，向上/下偏移再试
+        int offset = 0;
+        int bh = btn.height();
+        if (sameSpot && tapCount == 1) {
+            offset = (int) (bh * 0.22);
+        } else if (sameSpot && tapCount == 2) {
+            offset = -(int) (bh * 0.22);
+        }
+
         int x = (btn.centerX() + (int) ((Math.random() - 0.5) * 6)) * SCALE;
-        int y = (btn.centerY() + (int) ((Math.random() - 0.5) * 6)) * SCALE;
+        int y = (btn.centerY() + offset + (int) ((Math.random() - 0.5) * 6)) * SCALE;
 
         if (ClaimService.tapAt(x, y)) {
             if (!sameSpot) {
@@ -243,6 +333,7 @@ public class ProjectionService extends Service {
             lastTapAt = now;
             lastX = btn.centerX();
             lastY = btn.centerY();
+            awaitResult = true;
             LogBus.add("图像命中｜点击(" + x + "," + y + ") 第" + tapCount + "次");
         } else {
             LogBus.add("点击派发失败");
@@ -250,6 +341,25 @@ public class ProjectionService extends Service {
     }
 
     /** 按行扫描横向连续橙色块找按钮，避免粉色弹窗背景把范围撑爆 */
+    /** 近全黑/纯色帧视为无效（录屏切页时常见），返回 true 表示跳过 */
+    private boolean isBlankFrame(Bitmap bmp) {
+        int w = bmp.getWidth();
+        int h = bmp.getHeight();
+        int sum = 0;
+        int n = 0;
+        for (int y = (int) (h * 0.10); y < h * 0.90; y += Math.max(1, h / 20)) {
+            for (int x = (int) (w * 0.10); x < w * 0.90; x += Math.max(1, w / 20)) {
+                int c = bmp.getPixel(x, y);
+                int r = (c >> 16) & 0xFF;
+                int g = (c >> 8) & 0xFF;
+                int b = c & 0xFF;
+                sum += (r + g + b) / 3;
+                n++;
+            }
+        }
+        return n == 0 || (sum / n) < 18;
+    }
+
     private Rect findOrangeButton(Bitmap bmp) {
         int w = bmp.getWidth();
         int h = bmp.getHeight();
@@ -385,6 +495,10 @@ public class ProjectionService extends Service {
 
     @Override
     public void onDestroy() {
+        try {
+            mainHandler.removeCallbacks(pollFrame);
+        } catch (Throwable ignore) {
+        }
         try {
             if (virtualDisplay != null) {
                 virtualDisplay.release();

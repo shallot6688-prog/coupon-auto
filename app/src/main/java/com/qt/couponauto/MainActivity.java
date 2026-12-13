@@ -4,6 +4,8 @@ import android.app.Activity;
 import android.content.Intent;
 import android.graphics.Color;
 import android.graphics.Typeface;
+import android.media.projection.MediaProjectionManager;
+import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.provider.Settings;
@@ -28,7 +30,10 @@ public class MainActivity extends Activity {
     private EditText btnEdit;
     private EditText hintEdit;
     private Button toggleBtn;
+    private Button capBtn;
     private final Handler ui = new Handler();
+
+    private static final int REQ_CAP = 1001;
 
     private final Runnable ticker = new Runnable() {
         @Override
@@ -56,6 +61,31 @@ public class MainActivity extends Activity {
     protected void onDestroy() {
         ui.removeCallbacks(ticker);
         super.onDestroy();
+    }
+
+    @Override
+    protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+        super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode != REQ_CAP) {
+            return;
+        }
+        if (resultCode != RESULT_OK || data == null) {
+            LogBus.add("录屏授权被取消");
+            return;
+        }
+        try {
+            Intent svc = new Intent(this, ProjectionService.class);
+            svc.putExtra("code", resultCode);
+            svc.putExtra("data", data);
+            if (Build.VERSION.SDK_INT >= 26) {
+                startForegroundService(svc);
+            } else {
+                startService(svc);
+            }
+            LogBus.add("已请求启动录屏识别");
+        } catch (Exception e) {
+            LogBus.add("启动录屏服务失败: " + e.getClass().getSimpleName());
+        }
     }
 
     private int dp(int v) {
@@ -101,6 +131,23 @@ public class MainActivity extends Activity {
             }
         });
         root.addView(openSettings, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        capBtn = new Button(this);
+        capBtn.setText("② 授权截屏并开始识别");
+        capBtn.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                try {
+                    MediaProjectionManager mpm = (MediaProjectionManager)
+                            getSystemService(MEDIA_PROJECTION_SERVICE);
+                    startActivityForResult(mpm.createScreenCaptureIntent(), REQ_CAP);
+                } catch (Exception e) {
+                    LogBus.add("发起录屏授权失败: " + e.getClass().getSimpleName());
+                }
+            }
+        });
+        root.addView(capBtn, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
         pkgEdit = addField(root, "目标应用包名（留空=任意应用）", InputType.TYPE_CLASS_TEXT);

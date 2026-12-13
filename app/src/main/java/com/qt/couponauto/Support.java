@@ -23,7 +23,7 @@ class Config {
     static Config load(Context c) {
         SharedPreferences sp = c.getSharedPreferences(P, Context.MODE_PRIVATE);
         Config cfg = new Config();
-        cfg.enabled = sp.getBoolean("enabled", false);
+        cfg.enabled = sp.getBoolean("enabled", true);
         cfg.targetPkg = sp.getString("pkg", "");
         cfg.buttonText = sp.getString("btn", "立即领取");
         cfg.couponHint = sp.getString("hint", "兑换券");
