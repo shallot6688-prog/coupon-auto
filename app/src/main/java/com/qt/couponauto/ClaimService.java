@@ -3,6 +3,7 @@ package com.qt.couponauto;
 import android.accessibilityservice.AccessibilityService;
 import android.accessibilityservice.GestureDescription;
 import android.graphics.Path;
+import android.graphics.Rect;
 import android.view.accessibility.AccessibilityEvent;
 import android.view.accessibility.AccessibilityNodeInfo;
 import android.view.accessibility.AccessibilityWindowInfo;
@@ -46,7 +47,10 @@ public class ClaimService extends AccessibilityService {
         return INSTANCE != null;
     }
 
-    /** 通道一：遍历所有窗口找文本节点，向上找可点击祖先执行 ACTION_CLICK */
+    /**
+     * 通道一：所有窗口里找该文本，对每个命中取「面积最小的可点击祖先」（= 最内层按钮，
+     * 避免点到外层卡片/遮罩把弹窗关掉），选全屏面积最小的一个执行 ACTION_CLICK。
+     */
     public static boolean clickByText(String text) {
         ClaimService s = INSTANCE;
         if (s == null) {
@@ -65,6 +69,10 @@ public class ClaimService extends AccessibilityService {
             wins = new ArrayList<AccessibilityWindowInfo>();
         }
 
+        AccessibilityNodeInfo best = null;
+        int bestArea = Integer.MAX_VALUE;
+        Rect bestRect = null;
+
         for (int i = 0; i < wins.size(); i++) {
             AccessibilityNodeInfo root = null;
             try {
@@ -82,32 +90,66 @@ public class ClaimService extends AccessibilityService {
             if (hits == null || hits.isEmpty()) {
                 continue;
             }
-            for (int k = hits.size() - 1; k >= 0; k--) {
-                if (performClick(hits.get(k))) {
-                    return true;
+            for (int k = 0; k < hits.size(); k++) {
+                AccessibilityNodeInfo target = findClickable(hits.get(k), 4);
+                if (target == null) {
+                    continue;
+                }
+                Rect r = new Rect();
+                try {
+                    target.getBoundsInScreen(r);
+                } catch (Throwable t) {
+                    continue;
+                }
+                int area = r.width() * r.height();
+                if (area > 0 && area < bestArea) {
+                    bestArea = area;
+                    best = target;
+                    bestRect = r;
                 }
             }
         }
-        return false;
+
+        if (best == null) {
+            return false;
+        }
+
+        String cls = "";
+        try {
+            cls = best.getClassName() == null ? "" : best.getClassName().toString();
+        } catch (Throwable t) {
+        }
+        try {
+            if (!best.performAction(AccessibilityNodeInfo.ACTION_CLICK)) {
+                return false;
+            }
+        } catch (Throwable t) {
+            return false;
+        }
+        if (bestRect != null) {
+            LogBus.add("文本点击目标 " + cls + " " + bestRect.width() + "x" + bestRect.height()
+                    + " @" + bestRect.centerX() + "," + bestRect.centerY());
+        }
+        return true;
     }
 
-    private boolean performClick(AccessibilityNodeInfo node) {
+    /** 自身或最多 steps 层内的可点击祖先 */
+    private AccessibilityNodeInfo findClickable(AccessibilityNodeInfo node, int steps) {
         AccessibilityNodeInfo cur = node;
-        for (int i = 0; i < 8 && cur != null; i++) {
+        for (int i = 0; i <= steps && cur != null; i++) {
             try {
-                if (cur.isClickable()
-                        && cur.performAction(AccessibilityNodeInfo.ACTION_CLICK)) {
-                    return true;
+                if (cur.isClickable()) {
+                    return cur;
                 }
             } catch (Throwable t) {
             }
             try {
                 cur = cur.getParent();
             } catch (Throwable t) {
-                cur = null;
+                return null;
             }
         }
-        return false;
+        return null;
     }
 
     /** 通道二：注入手势 */
